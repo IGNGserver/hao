@@ -317,6 +317,10 @@ static const sigdb_ent sigdb[] = {
     {"_audit_token_to_egid", "I" AUDIT_TOKEN}, {"_audit_token_to_rgid", "I" AUDIT_TOKEN},
     {"_audit_token_to_au32", "v" AUDIT_TOKEN "^I^I^I^I^I^i^i^v"},
     {"_SecTaskCreateWithAuditToken", "^v^v" AUDIT_TOKEN},
+    /* struct mstats (40 bytes, 5x size_t): returned via x8 on arm64, hidden rdi sret on x86_64. */
+    {"_mstats", "{mstats=QQQQQ}"},
+    /* CGAffineTransform (48 bytes, 6x double): returned via x8 on arm64, hidden rdi sret on x86_64. */
+    {"_CTFontGetMatrix", "{CGAffineTransform=dddddd}^v"},
     /* Every other native function the 27.0 arm64-only userland imports that passes or returns an
      * aggregate by value whose AAPCS64 and SysV classifications differ -- dominated by audit_token_t
      * (32 bytes: by reference in a GP register on arm64, in the MEMORY class on the x86_64 stack),

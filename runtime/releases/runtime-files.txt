@@ -735,6 +735,8 @@ tests/guest/sitepack.swift
 tests/guest/sitepackhelper.swift
 tests/guest/sorts.c
 tests/guest/spawn0.c
+tests/guest/sret-c-abi.m
+tests/guest/sret-c-abi.sh
 tests/guest/sret-forward.c
 tests/guest/sret-forward.sh
 tests/guest/sretfwd.c
