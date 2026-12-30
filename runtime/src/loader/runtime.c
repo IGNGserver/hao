@@ -5704,11 +5704,17 @@ static bool missing_swift_symbol(hao_image *im, int ordinal, void *handle, const
     }
     const char *core = "/usr/lib/swift/libswiftCore.dylib";
     if (!handle || missing_dependency(handle) || handle == RTLD_DEFAULT ||
-        strcmp(name, "_$ss7Float16V11descriptionSSvg") || strcmp(im->deps[ordinal - 1], core)) return false;
-    void *constructor = dlsym(handle, "$sSS7cStringSSSPys4Int8VG_tcfC");
-    if (!constructor || !defined_in(constructor, core)) return false;
-    *addr = hao_swift_float16_description(name, constructor);
-    hao_bridge_bind_trap(name, HAO_BRS_TRAP);
+        strcmp(im->deps[ordinal - 1], core)) return false;
+    if (!strcmp(name, "_$ss7Float16V11descriptionSSvg")) {
+        void *constructor = dlsym(handle, "$sSS7cStringSSSPys4Int8VG_tcfC");
+        if (!constructor || !defined_in(constructor, core)) return false;
+        *addr = hao_swift_float16_description(name, constructor);
+        hao_bridge_bind_trap(name, HAO_BRS_TRAP);
+        return true;
+    }
+    void *f16 = hao_swift_float16_symbol(handle, name);
+    if (!f16) return false;
+    *addr = (uint64_t)(uintptr_t)f16;
     return true;
 }
 

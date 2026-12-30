@@ -470,6 +470,8 @@ tests/guest/ffi_control.c
 tests/guest/ffi_unwind.cpp
 tests/guest/float16-description.sh
 tests/guest/float16-description.swift
+tests/guest/float16-protocols.sh
+tests/guest/float16-protocols.swift
 tests/guest/fma16.c
 tests/guest/fma16.sh
 tests/guest/fma32.c

@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <limits.h>
+#include <sched.h>
 
 typedef void (*reg_fn)(const void *begin, const void *end);
 
@@ -94,12 +95,12 @@ uint64_t hao_swift_float16_description(const char *name, void *constructor)
 
 /* Resolution holds the runtime loader lock. Locate the optional native Swift
  * helper beside this runtime, and let dyld apply its ordinary loading policy. */
-void *hao_swift_float16_array(void)
+static void *swift_compat_handle(void)
 {
     static void *helper;
     if (!helper) {
         Dl_info info;
-        if (!dladdr((void *)hao_swift_float16_array, &info) || !info.dli_fname) return NULL;
+        if (!dladdr((void *)swift_compat_handle, &info) || !info.dli_fname) return NULL;
         const char *slash = strrchr(info.dli_fname, '/');
         if (!slash) return NULL;
         char path[PATH_MAX];
@@ -107,6 +108,12 @@ void *hao_swift_float16_array(void)
         if (n < 0 || (size_t)n >= sizeof path) return NULL;
         helper = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     }
+    return helper;
+}
+
+void *hao_swift_float16_array(void)
+{
+    void *helper = swift_compat_handle();
     return helper ? dlsym(helper, "hao_swift_float16_to_float") : NULL;
 }
 
@@ -127,7 +134,7 @@ bool hao_swift_relaid_type(const void *type)
  * value witnesses of a 2-byte POD (Builtin.Int16's: size and stride 2,
  * alignment 2, no extra inhabitants, as Builtin.FPIEEE16's on arm64).
  * Only a stub is changed: a struct with no fields whose witnesses have
- * size 0. Its members and conformances stay absent (docs/ISSUES.md). */
+ * size 0. */
 static void float16_layout(void *h)
 {
     uint64_t *md = dlsym(h, "$ss7Float16VN");
@@ -159,6 +166,211 @@ static void float16_layout(void *h)
     if (hao_verbose > 1) fprintf(stderr, "hao: Swift.Float16 metadata: 2-byte POD value witnesses\n");
 }
 
+static int float16_layout_state;   /* 0 uninit, 1 running, 2 done */
+static void ensure_float16_layout(void *h)
+{
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&float16_layout_state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        float16_layout(h);
+        __atomic_store_n(&float16_layout_state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&float16_layout_state, __ATOMIC_ACQUIRE) != 2) sched_yield();
+    }
+}
+
+/* Swift.Float16 protocol conformances (FloatingPoint and its ancestor
+ * hierarchy), absent from x86_64 libswiftCore. Built lazily on first import
+ * from HaoFloat16's witness tables in libhao_swift_compat.dylib, whose
+ * 2-byte POD representation matches arm64 Swift.Float16. */
+enum {
+    F16_EQ, F16_HASH, F16_COMP, F16_ADD, F16_INTLIT,
+    F16_NUM, F16_SIGNED, F16_STRIDE, F16_FP, F16_NPROTOS
+};
+
+typedef struct {
+    int32_t protocol;
+    int32_t typeref;
+    int32_t witness_table_pattern;
+    uint32_t flags;
+} f16_pcd;
+
+static struct {
+    const void *proto_ptrs[F16_NPROTOS];
+    const void *type_ptr;
+    f16_pcd mc[F16_NPROTOS];
+    int32_t records[F16_NPROTOS];
+    uint64_t wp_eq[2];
+    uint64_t wp_hash[5];
+    uint64_t wp_comp[6];
+    uint64_t wp_add[7];
+    uint64_t wp_intlit[4];
+    uint64_t wp_num[10];
+    uint64_t wp_signed[4];
+    uint64_t wp_stride[8];
+    uint64_t wp_fp[55];
+} f16_state;
+
+static uint64_t *const f16_wp_tab[F16_NPROTOS] = {
+    [F16_EQ]     = f16_state.wp_eq,
+    [F16_HASH]   = f16_state.wp_hash,
+    [F16_COMP]   = f16_state.wp_comp,
+    [F16_ADD]    = f16_state.wp_add,
+    [F16_INTLIT] = f16_state.wp_intlit,
+    [F16_NUM]    = f16_state.wp_num,
+    [F16_SIGNED] = f16_state.wp_signed,
+    [F16_STRIDE] = f16_state.wp_stride,
+    [F16_FP]     = f16_state.wp_fp,
+};
+
+static bool f16_check_req_kind(const uint32_t *pd, uint32_t wt_slot, unsigned expected_kind)
+{
+    uint32_t nsig = pd[3], nreq = pd[4];
+    if (wt_slot == 0 || wt_slot > nreq) return false;
+    const uint32_t *reqs = pd + 6 + 3 * nsig;
+    return (reqs[2 * (wt_slot - 1)] & 0xFu) == expected_kind;
+}
+
+static bool f16_init_conformances(void *core)
+{
+    static int state;   /* 0 uninit, 1 ok, -1 failed (caller holds load_lock) */
+    if (state) return state > 0;
+    state = -1;
+
+    ensure_float16_layout(core);
+    const void *f16_md = dlsym(core, "$ss7Float16VN");
+    const void *f16_mn = dlsym(core, "$ss7Float16VMn");
+    if (!hao_swift_relaid_type(f16_md) || !f16_mn) return false;
+
+    const void *int_md = dlsym(core, "$sSiN");
+    const void *int_sz_wp = dlsym(core, "$sSiSZsWP");
+    const void *int64_md = dlsym(core, "$ss5Int64VN");
+    const void *int64_lit_wp = dlsym(core, "$ss5Int64Vs35_ExpressibleByBuiltinIntegerLiteralsWP");
+    typedef const uint64_t *(*conforms_fn)(const void *, const void *);
+    conforms_fn conforms = (conforms_fn)dlsym(core, "swift_conformsToProtocol");
+    reg_fn reg_conf = (reg_fn)dlsym(core, "swift_registerProtocolConformances");
+    if (!int_md || !int_sz_wp || !int64_md || !int64_lit_wp || !conforms || !reg_conf) return false;
+
+    void *compat = swift_compat_handle();
+    if (!compat) return false;
+    typedef const void *(*donor_md_fn)(void);
+    donor_md_fn get_donor = (donor_md_fn)dlsym(compat, "hao_swift_float16_donor_metadata");
+    const void *donor_md = get_donor ? get_donor() : NULL;
+    if (!donor_md) return false;
+
+    static const struct { const char *sym; uint32_t nreq; } pinfo[F16_NPROTOS] = {
+        [F16_EQ]     = {"$sSQMp", 1},
+        [F16_HASH]   = {"$sSHMp", 4},
+        [F16_COMP]   = {"$sSLMp", 5},
+        [F16_ADD]    = {"$ss18AdditiveArithmeticMp", 6},
+        [F16_INTLIT] = {"$ss27ExpressibleByIntegerLiteralMp", 3},
+        [F16_NUM]    = {"$sSjMp", 9},
+        [F16_SIGNED] = {"$ss13SignedNumericMp", 3},
+        [F16_STRIDE] = {"$sSxMp", 7},
+        [F16_FP]     = {"$sSFMp", 54},
+    };
+
+    const uint32_t *pd[F16_NPROTOS];
+    for (int i = 0; i < F16_NPROTOS; i++) {
+        pd[i] = (const uint32_t *)dlsym(core, pinfo[i].sym);
+        if (!pd[i] || pd[i][4] != pinfo[i].nreq) return false;
+    }
+    /* Verify BaseProtocol (0), AssociatedType (7), AssociatedConformance (8)
+     * slot indices before patching witness tables. */
+    if (!f16_check_req_kind(pd[F16_HASH], 1, 0) ||
+        !f16_check_req_kind(pd[F16_COMP], 1, 0) ||
+        !f16_check_req_kind(pd[F16_ADD], 1, 0) ||
+        !f16_check_req_kind(pd[F16_INTLIT], 1, 8) || !f16_check_req_kind(pd[F16_INTLIT], 2, 7) ||
+        !f16_check_req_kind(pd[F16_NUM], 1, 0) || !f16_check_req_kind(pd[F16_NUM], 2, 0) ||
+        !f16_check_req_kind(pd[F16_NUM], 3, 8) || !f16_check_req_kind(pd[F16_NUM], 4, 8) ||
+        !f16_check_req_kind(pd[F16_NUM], 5, 7) ||
+        !f16_check_req_kind(pd[F16_SIGNED], 1, 0) ||
+        !f16_check_req_kind(pd[F16_STRIDE], 1, 0) || !f16_check_req_kind(pd[F16_STRIDE], 2, 8) ||
+        !f16_check_req_kind(pd[F16_STRIDE], 3, 8) || !f16_check_req_kind(pd[F16_STRIDE], 4, 7) ||
+        !f16_check_req_kind(pd[F16_FP], 1, 0) || !f16_check_req_kind(pd[F16_FP], 2, 0) ||
+        !f16_check_req_kind(pd[F16_FP], 3, 0) || !f16_check_req_kind(pd[F16_FP], 4, 8) ||
+        !f16_check_req_kind(pd[F16_FP], 5, 7))
+        return false;
+
+    for (int i = 0; i < F16_NPROTOS; i++) {
+        const uint64_t *dwt = conforms(donor_md, pd[i]);
+        if (!dwt) return false;
+        memcpy(f16_wp_tab[i], dwt, (size_t)(pinfo[i].nreq + 1) * sizeof(uint64_t));
+        f16_wp_tab[i][0] = (uint64_t)(uintptr_t)&f16_state.mc[i];
+    }
+
+    /* Patch parent witness tables, associated types and associated conformances.
+     * Direct aligned pointers (bit 0 == 0) satisfy swift_getAssociatedTypeWitness
+     * and swift_getAssociatedConformanceWitness without lazy mangled-name lookup. */
+    f16_state.wp_hash[1]   = (uint64_t)(uintptr_t)f16_state.wp_eq;
+    f16_state.wp_comp[1]   = (uint64_t)(uintptr_t)f16_state.wp_eq;
+    f16_state.wp_add[1]    = (uint64_t)(uintptr_t)f16_state.wp_eq;
+    f16_state.wp_intlit[1] = (uint64_t)(uintptr_t)int64_lit_wp;
+    f16_state.wp_intlit[2] = (uint64_t)(uintptr_t)int64_md;
+    f16_state.wp_num[1]    = (uint64_t)(uintptr_t)f16_state.wp_add;
+    f16_state.wp_num[2]    = (uint64_t)(uintptr_t)f16_state.wp_intlit;
+    f16_state.wp_num[3]    = (uint64_t)(uintptr_t)f16_state.wp_comp;
+    f16_state.wp_num[4]    = (uint64_t)(uintptr_t)f16_state.wp_num;
+    f16_state.wp_num[5]    = (uint64_t)(uintptr_t)f16_md;
+    f16_state.wp_signed[1] = (uint64_t)(uintptr_t)f16_state.wp_num;
+    f16_state.wp_stride[1] = (uint64_t)(uintptr_t)f16_state.wp_comp;
+    f16_state.wp_stride[2] = (uint64_t)(uintptr_t)f16_state.wp_comp;
+    f16_state.wp_stride[3] = (uint64_t)(uintptr_t)f16_state.wp_signed;
+    f16_state.wp_stride[4] = (uint64_t)(uintptr_t)f16_md;
+    f16_state.wp_fp[1]     = (uint64_t)(uintptr_t)f16_state.wp_hash;
+    f16_state.wp_fp[2]     = (uint64_t)(uintptr_t)f16_state.wp_signed;
+    f16_state.wp_fp[3]     = (uint64_t)(uintptr_t)f16_state.wp_stride;
+    f16_state.wp_fp[4]     = (uint64_t)(uintptr_t)int_sz_wp;
+    f16_state.wp_fp[5]     = (uint64_t)(uintptr_t)int_md;
+
+    f16_state.type_ptr = f16_mn;
+    for (int i = 0; i < F16_NPROTOS; i++) {
+        f16_state.proto_ptrs[i] = pd[i];
+        f16_pcd *c = &f16_state.mc[i];
+        c->protocol = (int32_t)((const char *)&f16_state.proto_ptrs[i] - (const char *)&c->protocol) | 1;
+        c->typeref = (int32_t)((const char *)&f16_state.type_ptr - (const char *)&c->typeref);
+        c->witness_table_pattern = (int32_t)((const char *)f16_wp_tab[i] - (const char *)&c->witness_table_pattern);
+        c->flags = 1u << 3;   /* TypeReferenceKind::IndirectTypeDescriptor */
+        f16_state.records[i] = (int32_t)((const char *)c - (const char *)&f16_state.records[i]);
+    }
+
+    reg_conf(&f16_state.records[0], &f16_state.records[F16_NPROTOS]);
+    if (hao_verbose > 1) fprintf(stderr, "hao: Swift.Float16 conformances: registered %d protocols\n", F16_NPROTOS);
+    state = 1;
+    return true;
+}
+
+void *hao_swift_float16_symbol(void *core_handle, const char *name)
+{
+    if (!core_handle || !name || strncmp(name, "_$ss7Float16V", 13)) return NULL;
+    static const struct { const char *sym; uint8_t proto; uint8_t is_wp; } syms[] = {
+        {"_$ss7Float16VSFsMc", F16_FP, 0},
+        {"_$ss7Float16VSFsWP", F16_FP, 1},
+        {"_$ss7Float16Vs13SignedNumericsMc", F16_SIGNED, 0},
+        {"_$ss7Float16Vs13SignedNumericsWP", F16_SIGNED, 1},
+        {"_$ss7Float16Vs18AdditiveArithmeticsMc", F16_ADD, 0},
+        {"_$ss7Float16Vs18AdditiveArithmeticsWP", F16_ADD, 1},
+        {"_$ss7Float16VSjsMc", F16_NUM, 0},
+        {"_$ss7Float16VSjsWP", F16_NUM, 1},
+        {"_$ss7Float16VSxsMc", F16_STRIDE, 0},
+        {"_$ss7Float16VSxsWP", F16_STRIDE, 1},
+        {"_$ss7Float16VSLsMc", F16_COMP, 0},
+        {"_$ss7Float16VSLsWP", F16_COMP, 1},
+        {"_$ss7Float16VSHsMc", F16_HASH, 0},
+        {"_$ss7Float16VSHsWP", F16_HASH, 1},
+        {"_$ss7Float16VSQsMc", F16_EQ, 0},
+        {"_$ss7Float16VSQsWP", F16_EQ, 1},
+        {"_$ss7Float16Vs27ExpressibleByIntegerLiteralsMc", F16_INTLIT, 0},
+        {"_$ss7Float16Vs27ExpressibleByIntegerLiteralsWP", F16_INTLIT, 1},
+    };
+    for (size_t i = 0; i < sizeof syms / sizeof *syms; i++) {
+        if (!strcmp(name, syms[i].sym)) {
+            if (!f16_init_conformances(core_handle)) return NULL;
+            return syms[i].is_wp ? (void *)f16_wp_tab[syms[i].proto] : (void *)&f16_state.mc[syms[i].proto];
+        }
+    }
+    return NULL;
+}
+
 /* The registration entry points are looked up only for an image that has
  * Swift metadata, and libswiftCore is opened RTLD_LOCAL: a program without
  * Swift (launchd, C tools) must not get the Swift runtime loaded, initialized
@@ -169,12 +381,10 @@ void hao_swift_register_image(hao_image *img)
     if (hao_opt.no_swiftreg) return;
     /* before the image's code runs: once libswiftCore is loaded (a Swift
      * guest's dependency on it loads it natively) */
-    static int f16;
-    if (!f16) {
+    if (__atomic_load_n(&float16_layout_state, __ATOMIC_ACQUIRE) != 2) {
         void *h = dlopen("/usr/lib/swift/libswiftCore.dylib", RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
         if (h) {
-            f16 = 1;
-            float16_layout(h);
+            ensure_float16_layout(h);
             dlclose(h);
         }
     }
