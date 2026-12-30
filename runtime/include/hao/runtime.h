@@ -635,7 +635,9 @@ void hao_jit_fork_child(void);         /* fork child: re-initialise the module's
 /* W^X (jit.c): hao's executable memory (code cache, Swift islands) is read/execute only. hao_wx_region
  * makes MAP_JIT memory mapped read/write (not executable) such a region; a write maps the bytes it
  * changes read/write elsewhere for its duration: hao_wx_begin (NULL: frozen, a fork child on an Intel
- * Mac) .. hao_wx_end, in a hao critical section, no write inside another. */
+ * Mac) .. hao_wx_end, in a hao critical section, no write inside another.
+ * The page-rounded extent of one write must fit in a single window slot. */
+#define HAO_WX_SLOT (8ull << 20)
 typedef struct { uintptr_t x, map, len; } hao_wx_win;
 bool hao_wx_region(void *x, size_t size);
 bool hao_wx_covers(uint64_t a, uint64_t n);

@@ -1106,14 +1106,14 @@ void hao_swiftmeta_perf_report(FILE *f, double nspc)
 
 /* --------------------------------------------------------------- islands */
 
-#define ISLAND_SLOT 32
+#define ISLAND_SLOT HAO_ISLAND_SLOT
 #define MAX_ISLANDS 4096
 /* [lo, hi) holds the entries made so far (hi is published after an entry is
  * written), [hi, cap) is room for the entries made at run time (key path
  * patterns, below) */
 static struct { uint64_t lo, hi, cap; hao_image *img; } islands[MAX_ISLANDS];
 static uint32_t n_islands;      /* published count: entries below it are complete */
-#define DYN_SLOTS 1024          /* room per image for run-time entries */
+#define DYN_SLOTS HAO_ISLAND_DYN_SLOTS
 
 bool hao_swiftmeta_is_island(uint64_t a)
 {
@@ -1136,8 +1136,7 @@ uint64_t hao_swiftmeta_island_target(uint64_t a)
     return 0;
 }
 
-/* Island memory is read/execute only (W^X, jit.c): entries are written through the address island_open
- * gives, for the one write; NULL when this process cannot write it (a frozen fork child) */
+/* One dynamic write to read/execute-only island memory. NULL in a frozen fork child. */
 static uint8_t *island_open(void *p, size_t n, hao_wx_win *win)
 {
     hao_crit_enter();
@@ -1168,6 +1167,36 @@ static void emit_entry(uint8_t *e, uint64_t guest, uint64_t bridge)
     memcpy(e + 16, jmp, 6);
     memcpy(e + ISLAND_BRIDGE, &cb, 8);
     memset(e + ISLAND_BRIDGE + 8, 0xcc, ISLAND_SLOT - ISLAND_BRIDGE - 8);   /* int3 */
+}
+
+/* The island must be contiguous and in rel32 range, but its write alias
+ * need not cover it all at once. The caller holds a critical section until
+ * publication. Only the private, target-sorted work list is changed here. */
+static bool island_fill(uint8_t *isl, size_t size, struct ent *e, size_t n)
+{
+    enum { CHUNK = 2u << 20 };   /* same as the AOT loader */
+    _Static_assert(CHUNK <= HAO_WX_SLOT && CHUNK % ISLAND_SLOT == 0, "whole island entries per write");
+    size_t k = 0, step = size <= HAO_WX_SLOT ? size : CHUNK;
+    for (size_t off = 0; off < size;) {
+        size_t len = size - off < step ? size - off : step;
+        hao_wx_win win;
+        uint8_t *w = hao_wx_begin(isl + off, len, &win);
+        if (!w) return false;
+        size_t used = 0;
+        while (used < len && k < n) {
+            uint64_t g = e[k].target, bridge = e[k].bridge;
+            emit_entry(w + used, g, bridge);
+            /* Consume the entire group, including duplicates of a chunk's last entry. */
+            do {
+                e[k++].target = (uintptr_t)(isl + off + used);
+            } while (k < n && e[k].target == g && e[k].bridge == bridge);
+            used += ISLAND_SLOT;
+        }
+        memset(w + used, 0xcc, len - used);   /* dynamic slots and page padding may span writes */
+        hao_wx_end(&win, len);
+        off += len;
+    }
+    return k == n;
 }
 
 /* Write e[0..n) (sorted by field, each field once) into the image: a rel32
@@ -1482,7 +1511,13 @@ void hao_swiftmeta_image(hao_image *img)
         if (img->base < lo) lo = img->base;
         if (img->base + img->vmsize > hi) hi = img->base + img->vmsize;
     }
-    uint64_t size = align_up((nt + DYN_SLOTS) * ISLAND_SLOT, (uint64_t)getpagesize());
+    size_t page = (size_t)getpagesize();
+    if (nt > (SIZE_MAX - (page - 1)) / ISLAND_SLOT - DYN_SLOTS) {
+        st_unplaced += w.n;
+        free(w.e);
+        return;
+    }
+    uint64_t size = align_up((nt + DYN_SLOTS) * ISLAND_SLOT, page);
     uint32_t slot = __atomic_load_n(&n_islands, __ATOMIC_RELAXED);
     uint8_t *isl = slot < MAX_ISLANDS ? island_place(img, lo, hi, size) : NULL;
     if (!isl) {
@@ -1496,26 +1531,13 @@ void hao_swiftmeta_image(hao_image *img)
         free(w.e);
         return;
     }
-    size_t t = 0;
-    uint64_t prev = 0, prev_bridge = 0;
-    hao_wx_win win;
-    uint8_t *iw = island_open(isl, size, &win);
-    if (!iw) {
+    hao_crit_enter();
+    if (!island_fill(isl, size, w.e, w.n)) {
+        hao_crit_leave();
         st_unplaced += w.n;
         free(w.e);
         return;
     }
-    for (size_t k = 0; k < w.n; k++) {
-        uint64_t g = w.e[k].target;
-        bool different = !k || g != prev || w.e[k].bridge != prev_bridge;
-        if (k && different) t++;
-        if (different) emit_entry(iw + t * ISLAND_SLOT, g, w.e[k].bridge);
-        prev = g;
-        prev_bridge = w.e[k].bridge;
-        w.e[k].target = (uint64_t)(uintptr_t)(isl + t * ISLAND_SLOT);   /* now: the entry */
-    }
-    memset(iw + nt * ISLAND_SLOT, 0xcc, size - nt * ISLAND_SLOT);
-    island_close(&win, size);
     /* publish the island before any field points at it */
     islands[slot].lo = (uint64_t)(uintptr_t)isl;
     islands[slot].hi = (uint64_t)(uintptr_t)isl + nt * ISLAND_SLOT;
@@ -1523,6 +1545,7 @@ void hao_swiftmeta_image(hao_image *img)
     islands[slot].img = img;
     __atomic_store_n(&n_islands, slot + 1, __ATOMIC_RELEASE);
     st_islands_bytes += size;
+    hao_crit_leave();
 
     /* rewrite the fields; one reached twice (a layout string two metadata records share) once */
     qsort(w.e, w.n, sizeof *w.e, cmp_field);

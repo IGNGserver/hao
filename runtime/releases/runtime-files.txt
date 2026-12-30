@@ -976,6 +976,7 @@ tests/host/svroutes.swift
 tests/host/svsettle.c
 tests/host/svsettle.sh
 tests/host/svsettle.swift
+tests/host/swift_island.c
 tests/host/swift_table_rows.c
 tests/host/swiftlayout.sh
 tests/host/swiftlayout.swift

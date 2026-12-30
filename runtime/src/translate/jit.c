@@ -518,7 +518,7 @@ static pthread_mutex_t wx_lock = PTHREAD_MUTEX_INITIALIZER;   /* adding a region
 static int wx_rosetta = -1;            /* sysctl.proc_translated */
 static int wx_frozen;                  /* a fork child that could not take the memory entries again */
 #define WX_WINDOW (256ull << 20)
-#define WX_SLOT (8ull << 20)           /* one write mapping at most: a burst of blocks, an island fill */
+#define WX_SLOT HAO_WX_SLOT            /* one write mapping at most */
 #define WX_SLOTS (WX_WINDOW / WX_SLOT) /* 32 */
 static uintptr_t wx_window;            /* reserved (no access) for the write mappings, which replace a part */
 static uint64_t wx_busy;               /* a bit per slot with a write mapping in it */

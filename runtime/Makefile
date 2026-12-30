@@ -458,7 +458,7 @@ spawn-pref-test: all $(B)/test_spawn_shape
 	tests/spawn-pref/check.sh $(abspath $(B))
 
 test: ## quick gate: unit, oracle, AOT and host tests, the x86 encoder
-test: spawn-pref-test companion-test jit-arena-test wx-cow-test stub-follow-test unit oracle aot bridgetest async-contract-test legacy-dyld-test indexed-mulhigh-test forktest jitlocktest ioregtest
+test: spawn-pref-test companion-test jit-arena-test wx-cow-test stub-follow-test swift-island-test unit oracle aot bridgetest async-contract-test legacy-dyld-test indexed-mulhigh-test forktest jitlocktest ioregtest
 	tools/check_x86.sh
 	python3.14 -I -B tests/host/fork_locks.py
 
@@ -561,6 +561,13 @@ wx-cow-test: $(B)/libhao.dylib $(B)/hao $(B)/libhao_identity.dylib
 .PHONY: stub-follow-test
 stub-follow-test: $(B)/libhao.dylib
 	OUT=$(abspath $(B))/stub-follow LIB=$(B) tests/host/stubfollow.sh
+
+$(B)/test_swift_island: tests/host/swift_island.c $(B)/libhao.dylib
+	$(CC) $(ARCH) $(WARN) -std=gnu11 -O1 -Iinclude -o $@ $< -L$(B) -lhao -Wl,-rpath,@executable_path && codesign -s - -f $@
+
+.PHONY: swift-island-test
+swift-island-test: $(B)/test_swift_island
+	timeout -s KILL 60 $<
 
 .PHONY: jit-arena-test
 jit-arena-test: $(B)/libhao.dylib $(B)/hao
