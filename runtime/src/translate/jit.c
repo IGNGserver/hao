@@ -758,11 +758,24 @@ static const wx_region *wx_holding(uint64_t a, uint64_t n)
     return NULL;
 }
 
-/* A word a stub loads: in hao's executable memory or the thunks' tables (the arena's data tail) */
+/* A word a stub loads: in hao's executable memory, the thunks' tables (the
+ * arena's data tail), or the overflow thunk table reservation (extra_tab_base). */
+#define EXTRA_TAB_BYTES (64ull << 20)
+#define MAX_EXTRA_PAGES 16384
+typedef struct { uint64_t code; uint64_t *tab; uint32_t used, cap; uint8_t typed; } extra_page;
+static extra_page extra_pages[MAX_EXTRA_PAGES];
+static uint32_t n_extra_pages;
+static int extra_cur[2] = {-1, -1};
+static uint8_t *extra_tab_base;
+static size_t extra_tab_used;
+
 static bool wx_stub_word(uint64_t a, uint64_t *v)
 {
     uint64_t t = (uint64_t)(uintptr_t)thunk_tab;
-    if (!wx_holding(a, 8) && !(t && a >= t && a - t <= ARENA_DATA - 8)) return false;
+    uint64_t et = (uint64_t)(uintptr_t)__atomic_load_n(&extra_tab_base, __ATOMIC_ACQUIRE);
+    if (!wx_holding(a, 8) && !(t && a >= t && a - t <= ARENA_DATA - 8) &&
+        !(et && a >= et && a - et <= EXTRA_TAB_BYTES - 8))
+        return false;
     memcpy(v, (const void *)(uintptr_t)a, 8);
     return true;
 }
@@ -779,20 +792,36 @@ bool hao_wx_stub_follow(uint64_t pc, uint64_t *r10, uint64_t *r11, bool *xor10)
     *xor10 = false;
     for (int step = 0; step < 16; step++) {
         if (pc == end) return true;
-        if (!wx_holding(pc, 16)) return false;   /* the longest form: movabs, 10 bytes; jmp [rip+0] and its word */
+        if (!wx_holding(pc, 5)) return false;
         const uint8_t *p = (const uint8_t *)(uintptr_t)pc;
         int32_t d;
         uint64_t v;
         if (p[0] == 0x4c && p[1] == 0x8b && (p[2] == 0x1d || p[2] == 0x15)) {        /* mov r11/r10, [rip+d] */
+            if (!wx_holding(pc, 7)) return false;
             memcpy(&d, p + 3, 4);
             if (!wx_stub_word(pc + 7 + (uint64_t)(int64_t)d, &v)) return false;
             if (p[2] == 0x1d) *r11 = v; else { *r10 = v; *xor10 = false; }
             pc += 7;
         } else if (p[0] == 0x49 && (p[1] == 0xbb || p[1] == 0xba)) {                 /* movabs r11/r10, imm64 */
+            if (!wx_holding(pc, 10)) return false;
             memcpy(&v, p + 2, 8);
             if (p[1] == 0xbb) *r11 = v; else { *r10 = v; *xor10 = false; }
             pc += 10;
+        } else if (p[0] == 0x4d && p[1] == 0x8b && p[2] == 0x1b) {                   /* mov r11, [r11] */
+            if (!wx_stub_word(*r11, &v)) return false;
+            *r11 = v;
+            pc += 3;
+        } else if (p[0] == 0x4d && p[1] == 0x8b && p[2] == 0x1a) {                   /* mov r11, [r10] */
+            if (!wx_stub_word(*r10, &v)) return false;
+            *r11 = v;
+            pc += 3;
+        } else if (p[0] == 0x4d && p[1] == 0x8b && p[2] == 0x52 && p[3] == 0x08) {   /* mov r10, [r10+8] */
+            if (!wx_stub_word(*r10 + 8, &v)) return false;
+            *r10 = v;
+            *xor10 = false;
+            pc += 4;
         } else if (p[0] == 0x41 && p[1] == 0xba) {                                   /* mov r10d, imm32 */
+            if (!wx_holding(pc, 6)) return false;
             uint32_t u;
             memcpy(&u, p + 2, 4);
             *r10 = u;
@@ -808,6 +837,7 @@ bool hao_wx_stub_follow(uint64_t pc, uint64_t *r10, uint64_t *r11, bool *xor10)
             memcpy(&d, p + 1, 4);
             pc += 5 + (uint64_t)(int64_t)d;
         } else if (p[0] == 0xff && p[1] == 0x25) {                                   /* jmp [rip+d] */
+            if (!wx_holding(pc, 6)) return false;
             memcpy(&d, p + 2, 4);
             if (!wx_stub_word(pc + 6 + (uint64_t)(int64_t)d, &v)) return false;
             pc = v;
@@ -8761,41 +8791,119 @@ static bool thunk_page(uint8_t *area, uint8_t **gen, uint8_t *end, unsigned slot
 }
 
 /* Beyond the initial pools, allocate callback entries from the shared JIT
- * reservation. This also works after a sandbox disallows new MAP_JIT mappings.
- * Publish the reverse mapping before exposing an entry to any caller. */
-static hao_gmap extra_plain = HAO_GMAP_INIT(2, 1, 8, 31);
-static hao_gmap extra_typed = HAO_GMAP_INIT(3, 1, 8, 31);
+ * reservation a page at a time (128 immutable 32-byte stubs per W^X write),
+ * loading their guest target (and signature) from an anonymous RW table
+ * reservation (extra_tab_base). This avoids per-thunk W^X Mach VM calls while
+ * still working after a sandbox disallows new MAP_JIT mappings. Because
+ * cache_ptr only advances upward, extra_pages[] stays sorted by code address
+ * for lock-free binary search in reverse lookups. */
+static bool extra_lookup(uint64_t a, uint8_t typed, uint64_t *guest, uint64_t *sig)
+{
+    uint32_t n = __atomic_load_n(&n_extra_pages, __ATOMIC_ACQUIRE);
+    if (!n) return false;
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (extra_pages[mid].code + (uint64_t)extra_pages[mid].cap * 32 <= a) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo >= n) return false;
+    const extra_page *ep = &extra_pages[lo];
+    if (ep->typed != typed || a < ep->code || ((a - ep->code) & 31)) return false;
+    uint32_t slot = (uint32_t)((a - ep->code) / 32);
+    if (slot >= __atomic_load_n(&ep->used, __ATOMIC_ACQUIRE)) return false;
+    if (typed) {
+        if (sig) *sig = __atomic_load_n(&ep->tab[(size_t)slot * 2 + 1], __ATOMIC_ACQUIRE);
+        if (guest) *guest = __atomic_load_n(&ep->tab[(size_t)slot * 2], __ATOMIC_ACQUIRE);
+    } else {
+        if (guest) *guest = __atomic_load_n(&ep->tab[slot], __ATOMIC_ACQUIRE);
+    }
+    return true;
+}
 
+/* thunk_lock held (and inside hao_crit) */
 static uint64_t extra_thunk(uint64_t guest, uint64_t signature, bool typed)
 {
-    hao_gmap *targets = typed ? &extra_typed : &extra_plain;
-    pthread_mutex_lock(&jit_lock);
-    uint8_t *entry = wx_frozen ? NULL : cache_space(32);
-    if (!entry) goto failed;
-    uint64_t address = (uintptr_t)entry;
-    bool fresh;
-    uint64_t *record = hao_gmap_claim1(targets, address, &fresh);
-    if (!record) goto failed;
-    hao_wx_win win;
-    uint8_t *w = hao_wx_begin(entry, 32, &win);
-    if (!w) goto failed;
-    /* movabs r11,guest; movabs r10,signature; jmp thunk_entry */
-    w[0] = 0x49; w[1] = 0xbb; memcpy(w + 2, &guest, 8);
-    w[10] = 0x49; w[11] = 0xba; memcpy(w + 12, &signature, 8);
-    w[20] = 0xe9;
-    int32_t jump = (int32_t)(thunk_entry - (entry + 25));
-    memcpy(w + 21, &jump, sizeof jump);
-    memset(w + 25, 0xcc, 7);
-    hao_wx_end(&win, 32);
-    block_commit(entry, 32);
-    pthread_mutex_unlock(&jit_lock);
-    record[1] = guest;
-    if (typed) record[2] = signature;
-    hao_gmap_publish1(targets, record, address);
-    return address;
-failed:
-    pthread_mutex_unlock(&jit_lock);
-    return 0;
+    if (__atomic_load_n(&wx_frozen, __ATOMIC_RELAXED)) return 0;
+    uint8_t kind = typed ? 1 : 0;
+    int cur = extra_cur[kind];
+    if (cur < 0 || extra_pages[cur].used >= extra_pages[cur].cap) {
+        uint32_t idx = n_extra_pages;
+        if (idx >= MAX_EXTRA_PAGES) return 0;
+        uint8_t *et = extra_tab_base;
+        if (!et) {
+            void *m = mmap(NULL, EXTRA_TAB_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (m == MAP_FAILED) return 0;
+            et = m;
+            __atomic_store_n(&extra_tab_base, et, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_lock(&jit_lock);
+        uint8_t *entry = NULL;
+        uint32_t nslots = 0;
+        if (!wx_frozen && cache_ptr <= cache_end) {
+            uint8_t *aligned = (uint8_t *)(((uintptr_t)cache_ptr + 4095) & ~(uintptr_t)4095);
+            if (aligned <= cache_end && (size_t)(cache_end - aligned) >= 4096) {
+                entry = aligned;
+                nslots = 128;
+            } else {
+                uint8_t *p = cache_space(32);
+                if (p) {
+                    size_t avail = (size_t)(cache_end - p);
+                    entry = p;
+                    nslots = (uint32_t)((avail >= 4096 ? 4096 : avail) / 32);
+                }
+            }
+        }
+        size_t words = (size_t)nslots * (typed ? 2u : 1u);
+        if (!entry || !nslots || extra_tab_used + words > EXTRA_TAB_BYTES / sizeof(uint64_t)) {
+            pthread_mutex_unlock(&jit_lock);
+            return 0;
+        }
+        uint64_t *tab = (uint64_t *)(void *)et + extra_tab_used;
+        size_t bytes = (size_t)nslots * 32;
+        hao_wx_win win;
+        uint8_t *w = hao_wx_begin(entry, bytes, &win);
+        if (!w) {
+            pthread_mutex_unlock(&jit_lock);
+            return 0;
+        }
+        for (uint32_t k = 0; k < nslots; k++) {
+            uint8_t *x = entry + (size_t)k * 32, *q = w + (size_t)k * 32;
+            unsigned n = 0;
+            if (!typed) {
+                uint64_t tp = (uint64_t)(uintptr_t)&tab[k];
+                q[n++] = 0x49; q[n++] = 0xbb; memcpy(q + n, &tp, 8); n += 8;        /* movabs r11, &tab[k] */
+                q[n++] = 0x4d; q[n++] = 0x8b; q[n++] = 0x1b;                         /* mov r11, [r11] */
+                q[n++] = 0x45; q[n++] = 0x31; q[n++] = 0xd2;                         /* xor r10d, r10d */
+            } else {
+                uint64_t tp = (uint64_t)(uintptr_t)&tab[(size_t)k * 2];
+                q[n++] = 0x49; q[n++] = 0xba; memcpy(q + n, &tp, 8); n += 8;        /* movabs r10, &tab[2*k] */
+                q[n++] = 0x4d; q[n++] = 0x8b; q[n++] = 0x1a;                         /* mov r11, [r10] */
+                q[n++] = 0x4d; q[n++] = 0x8b; q[n++] = 0x52; q[n++] = 0x08;          /* mov r10, [r10+8] */
+            }
+            int32_t jump = (int32_t)((intptr_t)thunk_entry - (intptr_t)(x + n + 5));
+            q[n++] = 0xe9; memcpy(q + n, &jump, 4); n += 4;                          /* jmp thunk_entry */
+            memset(q + n, 0xcc, 32 - n);
+        }
+        hao_wx_end(&win, bytes);
+        block_commit(entry, bytes);
+        pthread_mutex_unlock(&jit_lock);
+        extra_tab_used += words;
+        extra_pages[idx] = (extra_page){(uint64_t)(uintptr_t)entry, tab, 0, nslots, kind};
+        __atomic_store_n(&n_extra_pages, idx + 1, __ATOMIC_RELEASE);
+        extra_cur[kind] = (int)idx;
+        cur = (int)idx;
+    }
+    extra_page *ep = &extra_pages[cur];
+    uint32_t slot = ep->used;
+    if (typed) {
+        __atomic_store_n(&ep->tab[(size_t)slot * 2], guest, __ATOMIC_RELAXED);
+        __atomic_store_n(&ep->tab[(size_t)slot * 2 + 1], signature, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&ep->tab[slot], guest, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&ep->used, slot + 1, __ATOMIC_RELEASE);
+    return ep->code + (uint64_t)slot * 32;
 }
 
 /* fork child: the holders of these locks were not copied (see jit_lock) */
@@ -8864,8 +8972,8 @@ uint64_t hao_thunk_target(uint64_t a)
 {
     uint8_t *end = __atomic_load_n(&thunk_ptr, __ATOMIC_ACQUIRE);
     if (!thunk_area || a < (uintptr_t)thunk_area || a >= (uintptr_t)end) {
-        const uint64_t *record = hao_gmap_get1(&extra_plain, a);
-        return record ? record[1] : 0;
+        uint64_t g = 0;
+        return extra_lookup(a, 0, &g, NULL) ? g : 0;
     }
     if ((a - (uint64_t)(uintptr_t)thunk_area) & 31) return 0;
     return __atomic_load_n(&thunk_tab[(a - (uint64_t)(uintptr_t)thunk_area) / 32], __ATOMIC_ACQUIRE);
@@ -8925,8 +9033,8 @@ uint64_t hao_sig_thunk_sig(uint64_t a)
 {
     uint8_t *end = __atomic_load_n(&sig_ptr, __ATOMIC_ACQUIRE);
     if (!sig_area || a < (uintptr_t)sig_area || a >= (uintptr_t)end) {
-        const uint64_t *record = hao_gmap_get1(&extra_typed, a);
-        return record ? record[2] : 0;
+        uint64_t sig = 0;
+        return extra_lookup(a, 1, NULL, &sig) ? sig : 0;
     }
     if ((a - (uintptr_t)sig_area) & (SIG_SLOT - 1)) return 0;
     return __atomic_load_n(&sig_tab[(a - (uint64_t)(uintptr_t)sig_area) / SIG_SLOT * 2 + 1], __ATOMIC_ACQUIRE);
@@ -8937,8 +9045,8 @@ uint64_t hao_sig_thunk_target(uint64_t a)
 {
     uint8_t *end = __atomic_load_n(&sig_ptr, __ATOMIC_ACQUIRE);
     if (!sig_area || a < (uintptr_t)sig_area || a >= (uintptr_t)end) {
-        const uint64_t *record = hao_gmap_get1(&extra_typed, a);
-        return record ? record[1] : 0;
+        uint64_t g = 0;
+        return extra_lookup(a, 1, &g, NULL) ? g : 0;
     }
     if ((a - (uint64_t)(uintptr_t)sig_area) & (SIG_SLOT - 1)) return 0;
     return __atomic_load_n(&sig_tab[(a - (uint64_t)(uintptr_t)sig_area) / SIG_SLOT * 2], __ATOMIC_ACQUIRE);

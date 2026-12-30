@@ -12,6 +12,7 @@
 
 typedef struct hsig hsig;
 hsig *hao_sig(const char *enc);   /* abi.c */
+uint64_t hao_sig_thunk_sig(uint64_t a);   /* jit.c */
 
 static int fails;
 
@@ -62,6 +63,29 @@ int main(void)
     expect("island via sig thunk", (uint64_t)(uintptr_t)isl + 32, true, (uint64_t)(uintptr_t)sig, g2, false);
     expect("not a stub", (uint64_t)(uintptr_t)isl + 64, false, 0, 0, false);
     expect("outside", (uint64_t)(uintptr_t)&fails, false, 0, 0, false);
+    /* Overflow both initial pools into page-batched extra_thunk entries and verify
+     * hao_wx_stub_follow + reverse lookups on them. */
+    for (uint64_t i = 0; i < 65536; i++)
+        if (!hao_sig_thunk(0x7100000000ull + i * 4, sig)) { puts("FAIL fill sig pool"); return 1; }
+    uint64_t extra_sig_g = 0x7100000000ull + 65536 * 4;
+    uint64_t extra_typed = hao_sig_thunk(extra_sig_g, sig);
+    if (!extra_typed || hao_sig_thunk_target(extra_typed) != extra_sig_g ||
+        hao_sig_thunk_sig(extra_typed) != (uint64_t)(uintptr_t)sig) {
+        puts("FAIL extra typed thunk");
+        return 1;
+    }
+    expect("extra signature thunk", extra_typed, true, (uint64_t)(uintptr_t)sig, extra_sig_g, false);
+    for (uint64_t i = 0; i < 262144; i++) {
+        uint64_t gg = 0x7200000000ull + i * 4;
+        if (hao_thunk_for(gg) == gg) { puts("FAIL fill plain pool"); return 1; }
+    }
+    uint64_t extra_plain_g = 0x7200000000ull + 262144 * 4;
+    uint64_t extra_plain = hao_thunk_for(extra_plain_g);
+    if (extra_plain == extra_plain_g || hao_thunk_target(extra_plain) != extra_plain_g) {
+        puts("FAIL extra plain thunk");
+        return 1;
+    }
+    expect("extra plain thunk", extra_plain, true, 0, extra_plain_g, true);
     printf("stubfollow: %s\n", fails ? "FAIL" : "PASS");
     return fails != 0;
 }

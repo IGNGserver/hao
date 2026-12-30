@@ -189,7 +189,7 @@ typedef struct {
     size_t n, cap;
     struct ent *a;          /* absolute slots (value witness tables, witness table patterns) */
     size_t na, capa;
-    struct { uint64_t vwt; bool en; } *vwt;   /* value witness tables found */
+    uint64_t *vwt;          /* open-addressed set of value witness tables already visited */
     size_t nv, capv;
     bool oom;
     /* slots mode (hao_swiftmeta_slots): no fields are noted; every relative indirect(able) reference whose slot
@@ -361,21 +361,40 @@ static void note_abs(walk *w, uint64_t slot, int kind)
     w->a[w->na++] = (struct ent){slot, v, (uint8_t)kind, 1};
 }
 
+/* Open-addressed 64-bit address set: true if already present (else inserts). */
+static bool addr_set_add(uint64_t **tab, size_t *n, size_t *cap, uint64_t key, bool *oom)
+{
+    if (2 * (*n + 1) > *cap) {
+        size_t oc = *cap, c = oc ? 2 * oc : 1024;
+        uint64_t *nt = calloc(c, sizeof *nt), *old = *tab;
+        if (!nt) { if (oom) *oom = true; return true; }
+        for (size_t k = 0; k < oc; k++) {
+            if (!old[k]) continue;
+            size_t j = (size_t)((old[k] * 0x9E3779B97F4A7C15ull) >> 32) & (c - 1);
+            while (nt[j]) j = (j + 1) & (c - 1);
+            nt[j] = old[k];
+        }
+        free(old);
+        *tab = nt;
+        *cap = c;
+    }
+    size_t mask = *cap - 1;
+    size_t j = (size_t)((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+    while ((*tab)[j]) {
+        if ((*tab)[j] == key) return true;
+        j = (j + 1) & mask;
+    }
+    (*tab)[j] = key;
+    (*n)++;
+    return false;
+}
+
 /* a value witness table (ValueWitnessTable.h: 8 function pointers, size, stride, flags and extra inhabitants;
  * an enum's adds getEnumTag, destructiveProjectEnumData, destructiveInjectEnumTag) */
 static void note_vwt(walk *w, uint64_t vwt, bool en)
 {
     if (w->slot || !vwt || !in_img(w, vwt, en ? 112 : 88)) return;
-    for (size_t k = 0; k < w->nv; k++) if (w->vwt[k].vwt == vwt) return;
-    if (w->nv == w->capv) {
-        size_t c = w->capv ? 2 * w->capv : 64;
-        void *p = realloc(w->vwt, c * sizeof *w->vwt);
-        if (!p) { w->oom = true; return; }
-        w->vwt = p;
-        w->capv = c;
-    }
-    w->vwt[w->nv].vwt = vwt;
-    w->vwt[w->nv++].en = en;
+    if (addr_set_add(&w->vwt, &w->nv, &w->capv, vwt, &w->oom)) return;
     for (int k = 0; k < 8; k++) note_abs(w, vwt + 8ull * k, K_VWT);
     if (en) for (int k = 11; k < 14; k++) note_abs(w, vwt + 8ull * k, K_VWT);
 }
@@ -903,6 +922,7 @@ static void value_metadata(walk *w, uint64_t *desc, size_t nd)
 {
     if (!nd) return;
     qsort(desc, nd, sizeof *desc, cmp_desc);
+    uint64_t desc_lo = desc[0] & ~3ull, desc_hi = desc[nd - 1] & ~3ull;
     uint64_t *seen = NULL;
     size_t ns = 0, cs = 0;
     hao_image *img = w->img;
@@ -913,7 +933,7 @@ static void value_metadata(walk *w, uint64_t *desc, size_t nd)
         uint64_t a = align_up(img->sects[s].addr, 8), e = img->sects[s].addr + img->sects[s].size;
         for (a += 24; a + 8 <= e; a += 8) {
             uint64_t d = *(const uint64_t *)(uintptr_t)a;
-            if (d & 3) continue;
+            if ((d & 3) || d < desc_lo || d > desc_hi) continue;
             size_t lo = 0, hi = nd;
             while (lo < hi) { size_t m = (lo + hi) / 2; if ((desc[m] & ~3ull) < d) lo = m + 1; else hi = m; }
             if (lo == nd || (desc[lo] & ~3ull) != d) continue;
@@ -922,17 +942,7 @@ static void value_metadata(walk *w, uint64_t *desc, size_t nd)
             note_vwt(w, *(const uint64_t *)(uintptr_t)(a - 16), desc[lo] & 2);
             uint64_t ls = *(const uint64_t *)(uintptr_t)(a - 24);
             if (!(desc[lo] & 1) || !ls || !hao_image_extent(img, ls)) continue;
-            bool dup = false;
-            for (size_t k = 0; k < ns && !dup; k++) dup = seen[k] == ls;
-            if (dup) continue;
-            if (ns == cs) {
-                size_t c = cs ? 2 * cs : 64;
-                void *q = realloc(seen, c * sizeof *seen);
-                if (!q) break;
-                seen = q;
-                cs = c;
-            }
-            seen[ns++] = ls;
+            if (addr_set_add(&seen, &ns, &cs, ls, NULL)) continue;
             layout_string(w, ls);
         }
     }
@@ -1108,10 +1118,10 @@ void hao_swiftmeta_perf_report(FILE *f, double nspc)
 
 #define ISLAND_SLOT HAO_ISLAND_SLOT
 #define MAX_ISLANDS 4096
-/* [lo, hi) holds the entries made so far (hi is published after an entry is
- * written), [hi, cap) is room for the entries made at run time (key path
- * patterns, below) */
-static struct { uint64_t lo, hi, cap; hao_image *img; } islands[MAX_ISLANDS];
+/* [lo, static_hi) holds the sorted load-time entries, [static_hi, hi) holds
+ * run-time entries (key path patterns, layout templates), and [hi, cap) is
+ * room for further run-time entries (hi is published after an entry is written). */
+static struct { uint64_t lo, static_hi, hi, cap; hao_image *img; } islands[MAX_ISLANDS];
 static uint32_t n_islands;      /* published count: entries below it are complete */
 #define DYN_SLOTS HAO_ISLAND_DYN_SLOTS
 
@@ -1540,7 +1550,8 @@ void hao_swiftmeta_image(hao_image *img)
     }
     /* publish the island before any field points at it */
     islands[slot].lo = (uint64_t)(uintptr_t)isl;
-    islands[slot].hi = (uint64_t)(uintptr_t)isl + nt * ISLAND_SLOT;
+    islands[slot].static_hi = (uint64_t)(uintptr_t)isl + nt * ISLAND_SLOT;
+    islands[slot].hi = islands[slot].static_hi;
     islands[slot].cap = (uint64_t)(uintptr_t)isl + size;
     islands[slot].img = img;
     __atomic_store_n(&n_islands, slot + 1, __ATOMIC_RELEASE);
@@ -1831,16 +1842,39 @@ static uint64_t dyn_entry(hao_image *img, uint64_t g, uint64_t field)
         if (!iw) return 0;
         memset(iw, 0xcc, size);
         island_close(&win, size);
-        islands[n].lo = islands[n].hi = (uint64_t)(uintptr_t)isl;
+        islands[n].lo = islands[n].static_hi = islands[n].hi = (uint64_t)(uintptr_t)isl;
         islands[n].cap = (uint64_t)(uintptr_t)isl + size;
         islands[n].img = img;
         st_islands_bytes += size;
         __atomic_store_n(&n_islands, n + 1, __ATOMIC_RELEASE);
     }
-    for (uint64_t e = islands[k].lo; e < islands[k].hi; e += ISLAND_SLOT) {
-        uint64_t bridge;
+    const uint64_t cb_default = (uint64_t)(uintptr_t)hao_callback_entry;
+    /* Static entries [lo, static_hi) are sorted by (target, bridge) with
+     * bridge==0 (hao_callback_entry) first for a given target: binary search. */
+    size_t nstat = (size_t)((islands[k].static_hi - islands[k].lo) / ISLAND_SLOT);
+    if (nstat) {
+        size_t lo = 0, hi = nstat;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            uint64_t e = islands[k].lo + (uint64_t)mid * ISLAND_SLOT, target;
+            memcpy(&target, (const void *)(uintptr_t)(e + 2), 8);
+            if (target < g) lo = mid + 1; else hi = mid;
+        }
+        if (lo < nstat) {
+            uint64_t e = islands[k].lo + (uint64_t)lo * ISLAND_SLOT, target, bridge;
+            memcpy(&target, (const void *)(uintptr_t)(e + 2), 8);
+            memcpy(&bridge, (const void *)(uintptr_t)(e + ISLAND_BRIDGE), 8);
+            if (target == g && bridge == cb_default)
+                return hao_near_range(e, field, field + 4, ISLAND_SLOT) ? e : 0;
+        }
+    }
+    /* Scan only the small dynamic tail [static_hi, hi) (at most DYN_SLOTS). */
+    for (uint64_t e = islands[k].static_hi; e < islands[k].hi; e += ISLAND_SLOT) {
+        uint64_t target, bridge;
+        memcpy(&target, (const void *)(uintptr_t)(e + 2), 8);
+        if (target != g) continue;
         memcpy(&bridge, (const void *)(uintptr_t)(e + ISLAND_BRIDGE), 8);
-        if (bridge == (uint64_t)(uintptr_t)hao_callback_entry && hao_swiftmeta_island_target(e) == g)
+        if (bridge == cb_default)
             return hao_near_range(e, field, field + 4, ISLAND_SLOT) ? e : 0;
     }
     uint64_t e = islands[k].hi;

@@ -73,6 +73,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -432,6 +433,38 @@ static const char *unsealed_use(const uint8_t *cmds, uint32_t ncmds, uint64_t li
     return NULL;
 }
 
+typedef struct {
+    const uint8_t *bytes, *slots;
+    const hao_codesig *s;
+    uint64_t page, pages, start, end;
+    uint64_t *first_bad;
+} hash_job;
+
+static void hash_range(const hash_job *j)
+{
+    uint64_t page = j->page, limit = j->s->code_limit;
+    uint8_t htype = j->s->hash_type;
+    unsigned hsize = j->s->hash_size;
+    for (uint64_t i = j->start; i < j->end; i++) {
+        if ((i & 63) == 0 && __atomic_load_n(j->first_bad, __ATOMIC_RELAXED) < i) return;
+        uint64_t at = i * page;
+        size_t len = limit - at < page ? (size_t)(limit - at) : (size_t)page;
+        uint8_t d[CS_HASH_MAX];
+        md(htype, j->bytes + at, len, d);
+        if (memcmp(d, j->slots + i * hsize, hsize)) {
+            uint64_t cur = __atomic_load_n(j->first_bad, __ATOMIC_RELAXED);
+            while (i < cur && !__atomic_compare_exchange_n(j->first_bad, &cur, i, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+            return;
+        }
+    }
+}
+
+static void *hash_worker(void *arg)
+{
+    hash_range((const hash_job *)arg);
+    return NULL;
+}
+
 /* Every page hash of [0, code_limit) of the slice at bytes, which the
  * caller has checked to hold code_limit bytes: the memory the image is
  * built from, so the pages hashed here are the pages that run. *bad_exec
@@ -448,16 +481,41 @@ static bool pages_valid(const uint8_t *bytes, const hao_codesig *s, const hao_ra
         return false;
     }
     const uint8_t *slots = s->cd + s->hash_off;
-    for (uint64_t at = 0, i = 0; at < s->code_limit; at += page, i++) {
-        size_t len = s->code_limit - at < page ? (size_t)(s->code_limit - at) : (size_t)page;
-        uint8_t d[CS_HASH_MAX];
-        md(s->hash_type, bytes + at, len, d);
-        if (memcmp(d, slots + i * s->hash_size, s->hash_size)) {
-            snprintf(why, n, "page %llu (offset %#llx) does not match its hash", (unsigned long long)i, (unsigned long long)at);
-            for (int k = 0; bad_exec && k < nexec; k++)
-                if (at < exec[k].end && at + len > exec[k].off) *bad_exec = true;
-            return false;
+    uint64_t first_bad = pages;
+    unsigned nthreads = 1;
+    if (pages >= 1024) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu > 1) nthreads = ncpu > 8 ? 8u : (unsigned)ncpu;
+    }
+    if (nthreads == 1) {
+        hash_job job = {bytes, slots, s, page, pages, 0, pages, &first_bad};
+        hash_range(&job);
+    } else {
+        pthread_t th[8];
+        hash_job jobs[8];
+        bool spawned[8] = {false};
+        uint64_t chunk = (pages + nthreads - 1) / nthreads;
+        for (unsigned t = 0; t < nthreads; t++) {
+            uint64_t lo = (uint64_t)t * chunk;
+            uint64_t hi = lo + chunk < pages ? lo + chunk : pages;
+            jobs[t] = (hash_job){bytes, slots, s, page, pages, lo, hi, &first_bad};
+            if (t > 0 && lo < hi) spawned[t] = pthread_create(&th[t], NULL, hash_worker, &jobs[t]) == 0;
         }
+        /* Main thread handles chunk 0 and any chunk whose worker could not be created. */
+        hash_range(&jobs[0]);
+        for (unsigned t = 1; t < nthreads; t++)
+            if (!spawned[t] && jobs[t].start < jobs[t].end) hash_range(&jobs[t]);
+        for (unsigned t = 1; t < nthreads; t++)
+            if (spawned[t]) pthread_join(th[t], NULL);
+    }
+    uint64_t bad = __atomic_load_n(&first_bad, __ATOMIC_ACQUIRE);
+    if (bad < pages) {
+        uint64_t at = bad * page;
+        size_t len = s->code_limit - at < page ? (size_t)(s->code_limit - at) : (size_t)page;
+        snprintf(why, n, "page %llu (offset %#llx) does not match its hash", (unsigned long long)bad, (unsigned long long)at);
+        for (int k = 0; bad_exec && k < nexec; k++)
+            if (at < exec[k].end && at + len > exec[k].off) *bad_exec = true;
+        return false;
     }
     return true;
 }
