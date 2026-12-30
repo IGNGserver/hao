@@ -73,9 +73,23 @@ static inline int64_t sext21(uint32_t v) { return (int64_t)((uint64_t)v << 43) >
 /* Mark (taken[k] = 1) every target fn[k] whose address the image's code
  * materializes with adr, or adrp followed within 16 instructions by
  * add Xd, Xn, #imm12 on the adrp's register, or a direct Swift computed-keypath
- * identity materializes in read-only data. */
+ * identity materializes in read-only data. fn[0..nfn) must be sorted. */
 void hao_fnslots_address_taken(hao_image *img, const uint64_t *fn, size_t nfn, uint8_t *taken)
 {
+    if (!nfn) return;
+    uint64_t fn_lo = fn[0], fn_hi = fn[nfn - 1];
+    uint64_t pg_lo = fn_lo >> 12, pg_hi = fn_hi >> 12;
+    uint8_t *pbits = NULL;
+    if (pg_hi >= pg_lo && (pg_hi - pg_lo) < (1ull << 18)) {
+        size_t nb = (size_t)(((pg_hi - pg_lo) >> 3) + 1);
+        pbits = calloc(nb, 1);
+        if (pbits) {
+            for (size_t k = 0; k < nfn; k++) {
+                uint64_t idx = (fn[k] >> 12) - pg_lo;
+                pbits[idx >> 3] |= (uint8_t)(1u << (idx & 7));
+            }
+        }
+    }
     /* A computed Swift key path can name its identity directly by rel32 or
      * indirectly through a GOT slot. The identity is data, never a callback:
      * changing only the absolute slot to a thunk makes equivalent paths unequal
@@ -94,6 +108,11 @@ void hao_fnslots_address_taken(hao_image *img, const uint64_t *fn, size_t nfn, u
             if (((header >> 24) & 0x7f) != 2 || (header & 0x0030000fu)) continue;
             memcpy(&relative, (const void *)(uintptr_t)(a + off + 4), 4);
             uint64_t target = a + off + 4 + (uint64_t)(int64_t)relative;
+            if (target < fn_lo || target > fn_hi || (target & 3)) continue;
+            if (pbits) {
+                uint64_t idx = (target >> 12) - pg_lo;
+                if (!(pbits[idx >> 3] & (1u << (idx & 7)))) continue;
+            }
             long k = find_u64(fn, nfn, target);
             if (k >= 0) taken[k] = 1;
         }
@@ -111,22 +130,37 @@ void hao_fnslots_address_taken(hao_image *img, const uint64_t *fn, size_t nfn, u
             uint64_t pc = a + 4 * i, t;
             if ((x & 0x9F000000u) == 0x90000000u) {                       /* ADRP */
                 uint32_t imm = ((x >> 29) & 3) | (((x >> 5) & 0x7FFFF) << 2);
-                page[x & 31] = (pc & ~0xFFFull) + ((uint64_t)sext21(imm) << 12);
-                at[x & 31] = i;
+                uint64_t p = (pc & ~0xFFFull) + ((uint64_t)sext21(imm) << 12);
+                unsigned rd = x & 31;
+                uint64_t pg = p >> 12;
+                if (pg < pg_lo || pg > pg_hi ||
+                    (pbits && !(pbits[(pg - pg_lo) >> 3] & (1u << ((pg - pg_lo) & 7))))) {
+                    at[rd] = ~0ull;
+                    continue;
+                }
+                page[rd] = p;
+                at[rd] = i;
                 continue;
             }
             if ((x & 0x9F000000u) == 0x10000000u) {                       /* ADR */
                 uint32_t imm = ((x >> 29) & 3) | (((x >> 5) & 0x7FFFF) << 2);
                 t = pc + (uint64_t)sext21(imm);
+                if (t < fn_lo || t > fn_hi || (t & 3)) continue;
+                if (pbits) {
+                    uint64_t idx = (t >> 12) - pg_lo;
+                    if (!(pbits[idx >> 3] & (1u << (idx & 7)))) continue;
+                }
             } else if ((x & 0xFFC00000u) == 0x91000000u) {                /* ADD Xd, Xn, #imm12 */
                 unsigned rn = (x >> 5) & 31;
                 if (at[rn] == ~0ull || i - at[rn] > 16) continue;
                 t = page[rn] + ((x >> 10) & 0xFFF);
+                if (t < fn_lo || t > fn_hi || (t & 3)) continue;
             } else continue;
             long k = find_u64(fn, nfn, t);
             if (k >= 0) taken[k] = 1;
         }
     }
+    free(pbits);
 }
 
 /* the section holding a (cached: slots come in ascending runs) */
@@ -138,6 +172,25 @@ static int section_of(hao_image *img, uint64_t a, int *last)
     return -1;
 }
 
+/* Go binaries store runtime metadata and function values (firstmoduledata's
+ * minpc/maxpc, funcvals, itabs, type descriptors) in __DATA and __DATA_CONST
+ * sections; the Go runtime checks these pointers numerically against the
+ * image's guest text range (modulesinit, findfunc, FuncForPC, GC, reflection).
+ * Rewriting them to x86_64 thunk addresses breaks those checks. Keep guest
+ * addresses in Go images' static slots; native callers keep the fault path,
+ * and ObjC IMPs, blocks and register arguments are still bridged normally. */
+static bool is_go_image(const hao_image *img)
+{
+    for (int s = 0; s < img->nsects; s++) {
+        const char *sect = img->sects[s].sect;
+        if (!strcmp(sect, "__gopclntab") || !strcmp(sect, "__lrodata_gopcln") ||
+            !strcmp(sect, "__go_buildinfo") || !strcmp(sect, "__go_module") ||
+            !strcmp(sect, "__noptrdata"))
+            return true;
+    }
+    return false;
+}
+
 void hao_fnslots_image(hao_image *img)
 {
     size_t n = img->nfnslots;
@@ -146,6 +199,15 @@ void hao_fnslots_image(hao_image *img)
     img->nfnslots = img->capfnslots = 0;
     if (!n || !enabled()) { free(slots); return; }
     st_images++;
+    if (is_go_image(img)) {
+        st_slots += n;
+        st_skipped += n;
+        if (hao_verbose)
+            fprintf(stderr, "hao: %s: %zu function-pointer slots: 0 thunked, 0 kept, %zu skipped (Go image)\n",
+                    strrchr(img->path, '/') ? strrchr(img->path, '/') + 1 : img->path, n, n);
+        free(slots);
+        return;
+    }
 
     /* distinct targets, then the address-taken ones among them */
     uint64_t *fn = malloc(n * sizeof *fn);

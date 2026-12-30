@@ -397,7 +397,7 @@ msgsend_init sel_registerName unreviewed
 msgsend_invocation_arg objc_getClass unreviewed moved out of msgsend by inlining (NSInvocation setArgument:atIndex:)
 msgsend_ld_value objc_getClass unreviewed
 msgsend_varsniff_with snprintf unreviewed
-native dladdr unreviewed
+native dyld_image_header_containing_address memo-miss text_cache per image __TEXT range
 native pthread_mutex_lock unreviewed
 native_addr dladdr unreviewed
 native_call free unreviewed

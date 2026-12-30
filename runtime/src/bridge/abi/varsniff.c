@@ -178,7 +178,8 @@ bool hao_varsniff_prologue(const uint8_t *p, int *ngp, int *nfp) { return prolog
 
 /* The prologue of a native function: only when the address lies in a loaded image's __TEXT
  * (dlsym also returns data and absolute symbols), with the bytes read inside it. */
-#define TEXT_CACHE 64
+extern const struct mach_header *dyld_image_header_containing_address(const void *addr);
+#define TEXT_CACHE 256
 static struct { uint64_t lo, hi; } text_cache[TEXT_CACHE];   /* __TEXT ranges already found; imports cluster by library */
 static unsigned text_next;
 static pthread_mutex_t text_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -191,10 +192,8 @@ static bool native(uint64_t fn, int *ngp, int *nfp, bool six)
     for (unsigned k = 0; k < TEXT_CACHE && !known; k++) known = fn >= text_cache[k].lo && fn + 256 <= text_cache[k].hi;
     pthread_mutex_unlock(&text_lock);
     if (known) return prologue((const uint8_t *)(uintptr_t)fn, ngp, nfp, six);
-    Dl_info d;
-    if (!dladdr((const void *)(uintptr_t)fn, &d) || !d.dli_fbase) return false;
-    const struct mach_header_64 *mh = d.dli_fbase;
-    if (mh->magic != MH_MAGIC_64) return false;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)dyld_image_header_containing_address((const void *)(uintptr_t)fn);
+    if (!mh || mh->magic != MH_MAGIC_64) return false;
     const uint8_t *lc = (const uint8_t *)(mh + 1);
     for (uint32_t k = 0; k < mh->ncmds; k++, lc += ((const struct load_command *)lc)->cmdsize) {
         const struct segment_command_64 *sg = (const void *)lc;

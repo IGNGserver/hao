@@ -470,6 +470,8 @@ tests/guest/ffi_control.c
 tests/guest/ffi_unwind.cpp
 tests/guest/float16-description.sh
 tests/guest/float16-description.swift
+tests/guest/float16-protocols.sh
+tests/guest/float16-protocols.swift
 tests/guest/fma16.c
 tests/guest/fma16.sh
 tests/guest/fma32.c
@@ -548,6 +550,8 @@ tests/guest/generic-objc-destruct.swift
 tests/guest/genpair.sh
 tests/guest/genpair.swift
 tests/guest/genpair_lib.swift
+tests/guest/go-fnslots.c
+tests/guest/go-fnslots.sh
 tests/guest/gss.c
 tests/guest/gss.sh
 tests/guest/halfops.c
@@ -727,6 +731,8 @@ tests/guest/settledresult.sh
 tests/guest/settledresult.swift
 tests/guest/settledresult_lib.swift
 tests/guest/settledresult_thunks.c
+tests/guest/sig-atomic-pc.c
+tests/guest/sig-atomic-pc.sh
 tests/guest/sighelper.c
 tests/guest/signals.c
 tests/guest/signals.sh
@@ -735,6 +741,8 @@ tests/guest/sitepack.swift
 tests/guest/sitepackhelper.swift
 tests/guest/sorts.c
 tests/guest/spawn0.c
+tests/guest/sret-c-abi.m
+tests/guest/sret-c-abi.sh
 tests/guest/sret-forward.c
 tests/guest/sret-forward.sh
 tests/guest/sretfwd.c
@@ -976,6 +984,7 @@ tests/host/svroutes.swift
 tests/host/svsettle.c
 tests/host/svsettle.sh
 tests/host/svsettle.swift
+tests/host/swift_island.c
 tests/host/swift_table_rows.c
 tests/host/swiftlayout.sh
 tests/host/swiftlayout.swift

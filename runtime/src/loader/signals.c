@@ -651,6 +651,18 @@ static void deliver(hao_thread *t, int sig, uint64_t h, int flags, const siginfo
     *c = saved;
 
     /* write back what the handler changed */
+    bool want_move = m->ss.pc != orig.ss.pc;
+    bool moved = want_move && (guest_brk || in_guest) && t->seg;
+    if (want_move && !moved) {
+        /* A handler that moves pc (e.g. Go's SIGURG async preemption pushCall,
+         * which edits sp, lr and pc together) expects its register edits and
+         * pc change to take effect atomically. Applying sp/lr/register edits
+         * while ignoring the pc change corrupts the interrupted guest context. */
+        if (memcmp(&fr->uc.uc_sigmask, &orig_mask, sizeof orig_mask)) nuc->uc_sigmask = fr->uc.uc_sigmask;
+        if (hao_verbose)
+            fprintf(stderr, "hao: signal %d handler moved pc outside guest execution; ignored\n", sig);
+        return;
+    }
     for (int k = 0; k < 29; k++) if (m->ss.x[k] != orig.ss.x[k]) c->x[k] = m->ss.x[k];
     if (m->ss.fp != orig.ss.fp) c->x[29] = m->ss.fp;
     if (m->ss.lr != orig.ss.lr) c->x[30] = m->ss.lr;
@@ -659,7 +671,6 @@ static void deliver(hao_thread *t, int sig, uint64_t h, int flags, const siginfo
     if (m->ns.fpsr != orig.ns.fpsr) c->fpsr = m->ns.fpsr;
     if (m->ns.fpcr != orig.ns.fpcr) c->fpcr = m->ns.fpcr;
     if (memcmp(&fr->uc.uc_sigmask, &orig_mask, sizeof orig_mask)) nuc->uc_sigmask = fr->uc.uc_sigmask;
-    bool moved = m->ss.pc != orig.ss.pc && (guest_brk || in_guest) && t->seg;
     /* Registers changed in place, in translated code: it reads some of them
      * from host registers (jit.c's register cache). After a fault, or a
      * signal taken before the instruction began, the instruction runs again
@@ -684,8 +695,6 @@ static void deliver(hao_thread *t, int sig, uint64_t h, int flags, const siginfo
             hs->__rflags = hao_flags_to_rflags(tmp.flags, hs->__rflags);
         else c->flags = tmp.flags;
     } else if (flags_in_host && moved) c->flags = fl_image;
-    if (m->ss.pc != orig.ss.pc && !moved && hao_verbose)
-        fprintf(stderr, "hao: signal %d handler moved pc outside guest execution; ignored\n", sig);
     if (guest_brk) {
         /* The dispatcher is already between guest instructions. Return to
          * it normally with the handler's selected guest PC and registers. */
