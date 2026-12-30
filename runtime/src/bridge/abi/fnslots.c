@@ -138,6 +138,25 @@ static int section_of(hao_image *img, uint64_t a, int *last)
     return -1;
 }
 
+/* Go binaries store runtime metadata and function values (firstmoduledata's
+ * minpc/maxpc, funcvals, itabs, type descriptors) in __DATA and __DATA_CONST
+ * sections; the Go runtime checks these pointers numerically against the
+ * image's guest text range (modulesinit, findfunc, FuncForPC, GC, reflection).
+ * Rewriting them to x86_64 thunk addresses breaks those checks. Keep guest
+ * addresses in Go images' static slots; native callers keep the fault path,
+ * and ObjC IMPs, blocks and register arguments are still bridged normally. */
+static bool is_go_image(const hao_image *img)
+{
+    for (int s = 0; s < img->nsects; s++) {
+        const char *sect = img->sects[s].sect;
+        if (!strcmp(sect, "__gopclntab") || !strcmp(sect, "__lrodata_gopcln") ||
+            !strcmp(sect, "__go_buildinfo") || !strcmp(sect, "__go_module") ||
+            !strcmp(sect, "__noptrdata"))
+            return true;
+    }
+    return false;
+}
+
 void hao_fnslots_image(hao_image *img)
 {
     size_t n = img->nfnslots;
@@ -146,6 +165,15 @@ void hao_fnslots_image(hao_image *img)
     img->nfnslots = img->capfnslots = 0;
     if (!n || !enabled()) { free(slots); return; }
     st_images++;
+    if (is_go_image(img)) {
+        st_slots += n;
+        st_skipped += n;
+        if (hao_verbose)
+            fprintf(stderr, "hao: %s: %zu function-pointer slots: 0 thunked, 0 kept, %zu skipped (Go image)\n",
+                    strrchr(img->path, '/') ? strrchr(img->path, '/') + 1 : img->path, n, n);
+        free(slots);
+        return;
+    }
 
     /* distinct targets, then the address-taken ones among them */
     uint64_t *fn = malloc(n * sizeof *fn);

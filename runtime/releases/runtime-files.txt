@@ -550,6 +550,8 @@ tests/guest/generic-objc-destruct.swift
 tests/guest/genpair.sh
 tests/guest/genpair.swift
 tests/guest/genpair_lib.swift
+tests/guest/go-fnslots.c
+tests/guest/go-fnslots.sh
 tests/guest/gss.c
 tests/guest/gss.sh
 tests/guest/halfops.c
@@ -729,6 +731,8 @@ tests/guest/settledresult.sh
 tests/guest/settledresult.swift
 tests/guest/settledresult_lib.swift
 tests/guest/settledresult_thunks.c
+tests/guest/sig-atomic-pc.c
+tests/guest/sig-atomic-pc.sh
 tests/guest/sighelper.c
 tests/guest/signals.c
 tests/guest/signals.sh
